@@ -297,14 +297,13 @@ class MonthlyECHRScraper {
 		}
 
 		let timedOut = false;
-		await Promise.race([
+		let closeTimer;
+		try { await Promise.race([
 			Promise.resolve().then(() => browser.close()).catch((error) => {
 				log(`   ⚠️  Browser could not close (${reason}): ${error.message}`, true);
 			}),
-			this.sleep(BROWSER_CLOSE_TIMEOUT_MS).then(() => {
-				timedOut = true;
-			})
-		]);
+			new Promise(resolve => { closeTimer = setTimeout(() => { timedOut = true; resolve(); }, BROWSER_CLOSE_TIMEOUT_MS); })
+		]); } finally { clearTimeout(closeTimer); }
 
 		if (timedOut) {
 			log(`   ⚠️  Browser close exceeded ${BROWSER_CLOSE_TIMEOUT_MS / 1000}s (${reason}); continuing safely.`, true);
@@ -314,11 +313,12 @@ class MonthlyECHRScraper {
 	async ensureHealthyBrowser() {
 		const isExpired = this.browserStartedAt &&
 			Date.now() - this.browserStartedAt >= this.browserMaxUptimeMs;
-		if (this.browser && !isExpired) {
+		const disconnected = this.browser && typeof this.browser.isConnected === 'function' && !this.browser.isConnected();
+		if (this.browser && !isExpired && !disconnected) {
 			return;
 		}
 
-		if (isExpired) {
+		if (isExpired || disconnected) {
 			log('   ♻️  Restarting Chromium before its safe uptime limit.', true);
 			await this.closeBrowserWithinDeadline('scheduled restart');
 		}
@@ -328,6 +328,37 @@ class MonthlyECHRScraper {
 	}
 
 	async scrapeWithDeadline(applicationNumber, echrYear) {
+		// One budget per real attempt, not one budget shared by three nested
+		// Playwright retries. Recovery never advances the application checkpoint.
+		const maxAttempts = Math.min(3, this.maxScrapeRetries + 1);
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			try {
+				const result = await this.scrapeSingleAttemptWithDeadline(applicationNumber, echrYear);
+				if (attempt > 1) this.recordActivity('source_recovered', {
+					applicationNumber: `${applicationNumber}/${echrYear}`, attempt,
+					message: 'SOP bağlantısı toparlandı; aynı başvurunun kaynak yanıtı alındı.',
+				});
+				return result;
+			} catch (error) {
+				if (!isTemporaryScrapeError(error)) throw error;
+				await this.closeBrowserWithinDeadline('temporary SOP failure');
+				if (attempt >= maxAttempts || this.shouldStopBeforeNextAttempt()) {
+					error.recoveryExhausted = true;
+					throw error;
+				}
+				const delayMs = Math.min(8000, 1000 * (2 ** attempt));
+				this.recordActivity('technical_retry', {
+					applicationNumber: `${applicationNumber}/${echrYear}`, attempt, maxAttempts,
+					message: `Geçici SOP hatası; aynı başvuru yeni tarayıcıyla yeniden denenecek (${attempt + 1}/${maxAttempts}). ${String(error.message).slice(0, 500)}`,
+				});
+				log(`   🔁 SOP recovery ${attempt + 1}/${maxAttempts}: retaining ${applicationNumber}/${echrYear}, waiting ${delayMs}ms.`, true);
+				await this.sleep(delayMs);
+				if (this.shouldStopBeforeNextAttempt()) { error.recoveryExhausted = true; throw error; }
+			}
+		}
+	}
+
+	async scrapeSingleAttemptWithDeadline(applicationNumber, echrYear) {
 		try {
 			await this.ensureHealthyBrowser();
 		} catch (error) {
@@ -339,7 +370,7 @@ class MonthlyECHRScraper {
 			this.browser,
 			applicationNumber,
 			echrYear,
-			{ maxRetries: this.maxScrapeRetries }
+			{ maxRetries: 0 }
 		));
 
 		try {
@@ -1049,9 +1080,9 @@ class MonthlyECHRScraper {
 				const message = String(error.message || error).slice(0, 2000);
 				log(`   ❌ ${phase} error at ${applicationNumber}: ${message}`, true);
 				this.recordActivity('technical_error', { applicationNumber, message });
-				if (technicalErrorCount >= CURRENT_SCAN_MAX_CONSECUTIVE_TECHNICAL_ERRORS) {
+				if (error.recoveryExhausted || technicalErrorCount >= CURRENT_SCAN_MAX_CONSECUTIVE_TECHNICAL_ERRORS) {
 					await this.flushBatch();
-					log(`   ⚠️  ${CURRENT_SCAN_MAX_CONSECUTIVE_TECHNICAL_ERRORS} consecutive ${phase} technical errors; deferring this scan to the next scheduled run.`, true);
+					log(`   ⚠️  ${phase} recovery exhausted; deferring with the same application retained.`, true);
 					return { completed: false, runtimeLimit: false, deferred: true };
 				}
 			}

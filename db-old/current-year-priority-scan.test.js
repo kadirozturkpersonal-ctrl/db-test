@@ -240,6 +240,7 @@ test('a stalled Playwright attempt is bounded and its browser is discarded', asy
     const scraper = new MonthlyECHRScraper({
         d1: {},
         scrapeAttemptTimeoutMs: 5,
+        maxScrapeRetries: 0,
         createBrowser: async () => ({
             close: async () => { closeCalls++; }
         }),

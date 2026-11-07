@@ -11,6 +11,7 @@ const DEFAULT_MAX_RETRIES = 2;
 // application is absent from SOP.
 const SOP_RESULT_TIMEOUT_MS = 30000;
 const BROWSER_LAUNCH_TIMEOUT_MS = 60000;
+const CONTEXT_CLOSE_TIMEOUT_MS = 5000;
 
 class TemporaryScrapeError extends Error {
 	constructor(message, cause) {
@@ -74,6 +75,7 @@ async function scrapeECHRApplicationOnce(browser, applicationNumber, application
 	// Chromium may be restarted by the outer deadline while this setup is in
 	// flight, so setup errors must follow the same retry path as page errors.
 	let context;
+	let scrapeError;
 
 	try {
 		context = await browser.newContext();
@@ -82,33 +84,26 @@ async function scrapeECHRApplicationOnce(browser, applicationNumber, application
 		await page.route('**/*', route => ['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue());
 
 		// Navigate to the URL
-		await page.goto(url, {
+		const response = await page.goto(url, {
 			waitUntil: 'domcontentloaded',
 			timeout: 30000
 		});
+		if (response && !response.ok()) {
+			throw new TemporaryScrapeError(`SOP HTTP ${response.status()}; kaynak yanıtı doğrulanamadı.`);
+		}
 
 		// Wait for either a real result or SOP's explicit error panel.  Do not
 		// convert a slow/blocked page into a "not found" record: that would
 		// overwrite the health signal of every application in a daily run.
-		const waitForSopPanel = (selector, outcome) => page
-			.waitForSelector(selector, { timeout: SOP_RESULT_TIMEOUT_MS })
-			.then(() => outcome)
-			.catch(error => {
-				if (error.name === 'TimeoutError') return null;
-				throw error;
-			});
+		const panel = await page.waitForSelector('#ResultPanel:visible, #error-container:visible', { timeout: SOP_RESULT_TIMEOUT_MS });
+		const outcome = await panel.getAttribute('id');
 
-		const outcome = await Promise.race([
-			waitForSopPanel('#ResultPanel', 'result'),
-			waitForSopPanel('#error-container', 'no_info')
-		]);
-
-		if (outcome === 'no_info') {
+		if (outcome === 'error-container') {
 			log(`   ⚠️  SOP returned no information`, true);
 			return null;
 		}
 
-		if (outcome !== 'result') {
+		if (outcome !== 'ResultPanel') {
 			throw new Error(`SOP result panel did not load within ${SOP_RESULT_TIMEOUT_MS / 1000} seconds`);
 		}
 
@@ -161,9 +156,11 @@ async function scrapeECHRApplicationOnce(browser, applicationNumber, application
 
 		// Validate essential data
 		if (!data.applicationNumber || !data.applicationTitle) {
-			log(`   ⚠️  Page found but missing essential data`, true);
-			return null;
+			throw new TemporaryScrapeError('SOP result is incomplete; missing application number or title.');
 		}
+		const expectedNumber = `${Number(applicationNumber)}/${String(applicationYear).slice(-2).padStart(2, '0')}`;
+		const actualNumber = String(data.applicationNumber).replace(/\s/g, '').replace(/^0+(?=\d)/, '');
+		if (actualNumber !== expectedNumber) throw new TemporaryScrapeError(`SOP application mismatch: requested ${expectedNumber}, received ${actualNumber}.`);
 
 		// Pretty print the results
 		log(`   ✅ Found: ${data.applicationTitle}`);
@@ -177,12 +174,23 @@ async function scrapeECHRApplicationOnce(browser, applicationNumber, application
 
 	} catch (error) {
 		log(`   ❌ Error: ${error.message}`, true);
-		throw new TemporaryScrapeError(error.message, error);
+		scrapeError = isTemporaryScrapeError(error) ? error : new TemporaryScrapeError(error.message, error);
+		throw scrapeError;
 	} finally {
-		// Only close the context (cheap), NOT the browser
-		await context?.close().catch(error => {
-			log(`   ⚠️  Could not close browser context: ${error.message}`, true);
-		});
+		// Context teardown can stall too. Do not let it consume every retry or
+		// turn a partial response into an authoritative no-info result.
+		if (context) {
+			let timer;
+			try {
+				await Promise.race([
+					Promise.resolve().then(() => context.close()),
+					new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('SOP context cleanup timed out')), CONTEXT_CLOSE_TIMEOUT_MS); }),
+				]);
+			} catch (error) {
+				log(`   ⚠️  Could not close browser context: ${error.message}`, true);
+				if (!scrapeError) throw new TemporaryScrapeError(error.message, error);
+			} finally { clearTimeout(timer); }
+		}
 	}
 }
 

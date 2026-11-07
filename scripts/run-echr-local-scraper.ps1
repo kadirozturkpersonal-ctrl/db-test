@@ -84,10 +84,12 @@ $env:SAFE_STOP_BUFFER_MINUTES = '15'
 $env:SCRAPE_ATTEMPT_TIMEOUT_MS = '60000'
 $env:BROWSER_MAX_UPTIME_MINUTES = '90'
 $env:ECHR_PUBLISHED_SNAPSHOT_REFRESH_URL = 'http://localhost:3000/api/echr-db/refresh'
-$systemChrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-if (Test-Path -LiteralPath $systemChrome) {
-    $env:ECHR_BROWSER_EXECUTABLE_PATH = $systemChrome
-}
+# Use the same version-matched headless runtime verified by the nightly task,
+# not an independently updated desktop Chrome / CDP protocol combination.
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $runtimeDir 'playwright-browsers'
+$env:ECHR_BROWSER_EXECUTABLE_PATH = $null
+& $nodePath (Join-Path $PSScriptRoot 'echr-browser-runtime.cjs') 2>&1 | Tee-Object -FilePath $logPath -Append
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # The 02:00 full scan must not take the writer from an unfinished daily turn.
 # Wait within the existing daily recovery window; completed days proceed at once.
