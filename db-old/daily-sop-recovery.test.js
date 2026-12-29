@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { WeeklyECHRScraper } = require('./weekly-scraper');
-const { readCheckpoint, writeJsonAtomic } = require('./daily-sop-checkpoint');
+const { readCheckpoint, writeJsonAtomic, writeCheckpoint } = require('./daily-sop-checkpoint');
 const { D1Adapter } = require('./d1-adapter');
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul' }).format(new Date());
 
@@ -83,6 +83,88 @@ test('completed checkpoint is restricted to the current pool and business day', 
     scraper.restoreCheckpoint([{ application_number: '1/26' }]);
     assert.equal(scraper.processedCount, 1);
     assert.equal(readCheckpoint(filename, '2000-01-01'), null);
+});
+
+test('zero-filled primary is quarantined and the last verified backup is preserved', t => {
+    const directory = fixture(t);
+    const filename = path.join(directory, 'checkpoint.json');
+    const payload = { date: today(), runId: 'r', startedAt: new Date().toISOString(), results: [{ applicationNumber: '1/26', type: 'found' }] };
+    writeCheckpoint(filename, payload);
+    writeCheckpoint(filename, { ...payload, results: [...payload.results, { applicationNumber: '2/26', type: 'no_info' }] });
+    const backup = fs.readFileSync(`${filename}.bak`);
+    const zeroes = Buffer.alloc(128);
+    fs.writeFileSync(filename, zeroes);
+    assert.deepEqual(readCheckpoint(filename, today(), { quarantine: true }).results, payload.results);
+    assert.equal(fs.existsSync(filename), false);
+    const quarantined = fs.readdirSync(directory).find(file => file.startsWith('checkpoint.json.corrupt-'));
+    assert.deepEqual(fs.readFileSync(path.join(directory, quarantined)), zeroes);
+    writeCheckpoint(filename, payload);
+    assert.deepEqual(fs.readFileSync(`${filename}.bak`), backup);
+});
+
+test('unrecoverable checkpoint permits rescan and preserves corrupt bytes', t => {
+    const directory = fixture(t);
+    const filename = path.join(directory, 'checkpoint.json');
+    fs.writeFileSync(filename, Buffer.alloc(128));
+    assert.equal(readCheckpoint(filename, today(), { quarantine: true }), null);
+    assert.equal(fs.readdirSync(directory).filter(file => file.startsWith('checkpoint.json.corrupt-')).length, 1);
+});
+
+test('checksummed but modified progress is rejected even when it parses', t => {
+    const directory = fixture(t);
+    const filename = path.join(directory, 'checkpoint.json');
+    writeCheckpoint(filename, { date: today(), runId: 'r', startedAt: new Date().toISOString(), results: [] });
+    const payload = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    writeJsonAtomic(filename, { ...payload, results: [{ applicationNumber: '2/26', type: 'found' }] });
+    assert.equal(readCheckpoint(filename, today()), null);
+});
+
+test('activity fallback only trusts found results from the one scanner run that D1 confirms today', async t => {
+    const directory = fixture(t), date = today(), now = new Date().toISOString();
+    const activity = path.join(directory, 'activity.jsonl');
+    const common = { runId: 'scope-scanner', phase: 'daily-subscription-sop', at: now };
+    fs.writeFileSync(activity, [
+        { ...common, type: 'run_started', caseCount: 3 },
+        { ...common, type: 'found', applicationNumber: '1/26' },
+        { ...common, type: 'found', applicationNumber: '2/26' },
+        { ...common, type: 'no_info', applicationNumber: '3/26' },
+        { ...common, type: 'found', applicationNumber: '99/26' },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n{partial');
+    const scraper = new WeeklyECHRScraper('echr-db', { d1: { querySQL: async (sql, params) => {
+        if (sql.includes('FROM echr_scraper_runs')) { assert.deepEqual(params, [date, 3]); return [{ id: common.runId, started_at: now }]; }
+        assert.deepEqual(params, ['1/26', '2/26', date]);
+        return [{ application_number: '1/26' }];
+    } } });
+    scraper.activityFile = activity;
+    scraper.panelRunId = 'panel';
+    await scraper.restoreFromVerifiedActivity(['1/26', '2/26', '3/26'].map(application_number => ({ application_number })));
+    assert.equal(scraper.runId, common.runId);
+    assert.deepEqual([...scraper.completedResults.keys()], ['1/26']);
+});
+
+test('a repeated same-day no-info does not double count and invalidates a same-day hit', async t => {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    db.exec(`CREATE TABLE applications (application_number TEXT PRIMARY KEY, not_found_count INTEGER,
+        last_checked_date TEXT, skip_scraping INTEGER DEFAULT 0, updated_at TEXT);
+        INSERT INTO applications (application_number, not_found_count, last_checked_date) VALUES ('1/26', 0, '${today()}');`);
+    const check = async () => {
+        const scraper = new WeeklyECHRScraper('echr-db', { d1: { querySQL: async (sql, params) => {
+            if (sql.includes('UPDATE applications')) db.prepare(sql).run(...params);
+            return [];
+        } }, createBrowser: async () => ({ close: async () => {} }), scrapeApplication: async () => null });
+        scraper.checkpointFile = null;
+        scraper.scopeFile = null;
+        scraper.activityFile = null;
+        scraper.getSubscribedCases = async () => [{ application_number: '1/26' }];
+        scraper.sleep = async () => {};
+        await scraper.run();
+    };
+    await check();
+    assert.equal(db.prepare('SELECT not_found_count FROM applications').get().not_found_count, 1);
+    await check();
+    assert.equal(db.prepare('SELECT not_found_count FROM applications').get().not_found_count, 1);
 });
 
 test('daily writes never call bulk import or legacy shell fallbacks', async () => {
