@@ -33,6 +33,15 @@ test('daily wrapper uses the same cache and health check inside its writer mutex
     assert.ok(source.indexOf("'echr-browser-runtime.cjs'") < source.lastIndexOf('& $nodePath $supervisor'));
 });
 
+test('a locally bound notification continuation preserves authentication and rejects another host', () => {
+    const source = fs.readFileSync(require('node:path').join(__dirname, 'run-echr-local-daily-sop.ps1'), 'utf8');
+    assert.match(source, /\[string\]\$PanelUrl/);
+    assert.match(source, /\$panelUri.Host -notin @\('localhost','127.0.0.1'\)/);
+    assert.match(source, /\$panelUri.Port -ne 3000/);
+    assert.match(source, /\$env:HUMAN_RIGHTS_DAILY_UPDATE_URL = \$PanelUrl.TrimEnd/);
+    assert.match(source, /HUMAN_RIGHTS_DAILY_UPDATE_CRON_SECRET/);
+});
+
 test('full scan gives the unfinished daily turn priority before acquiring its writer', () => {
     const source = fs.readFileSync(require('node:path').join(__dirname, 'run-echr-local-scraper.ps1'), 'utf8');
     const priority = source.indexOf("while ($Slot -eq '02:00')");

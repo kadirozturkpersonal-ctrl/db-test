@@ -13,11 +13,12 @@
 require('dotenv').config();
 const fs = require('fs');
 const crypto = require('crypto');
+const { createInterface } = require('node:readline');
 const { scrapeECHRApplication, createBrowser, isTemporaryScrapeError } = require('./improved-scraper');
 const { D1Adapter, ISTANBUL_SQL_DATE } = require('./d1-adapter');
 const { isD1StopError } = require('./d1-runtime-errors');
 const { log } = require('./debug');
-const { writeJsonAtomic, readCheckpoint } = require('./daily-sop-checkpoint');
+const { writeJsonAtomic, readCheckpoint, writeCheckpoint } = require('./daily-sop-checkpoint');
 
 function getIstanbulDate() {
 	return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul' }).format(new Date());
@@ -43,6 +44,7 @@ class WeeklyECHRScraper {
 		this.verifiedApplicationNumbers = new Set();
 		this.checkpointFile = process.env.DAILY_SOP_CHECKPOINT_FILE || null;
 		this.scopeFile = process.env.DAILY_SOP_SCOPE_FILE || null;
+		this.panelRunId = null;
 		this.businessDate = getIstanbulDate();
 		this.completedResults = new Map();
 
@@ -59,16 +61,24 @@ class WeeklyECHRScraper {
 
 	checkpoint() {
 		if (!this.checkpointFile) return;
-		writeJsonAtomic(this.checkpointFile, {
-			version: 1, date: this.businessDate, runId: this.runId,
+		writeCheckpoint(this.checkpointFile, {
+			date: this.businessDate, runId: this.runId,
 			startedAt: this.runStartedAt, updatedAt: new Date().toISOString(),
 			results: [...this.completedResults.values()],
 		});
 	}
 
 	restoreCheckpoint(cases) {
-		const stored = readCheckpoint(this.checkpointFile, this.businessDate);
-		if (!stored) return;
+		const stored = readCheckpoint(this.checkpointFile, this.businessDate, {
+			quarantine: true,
+			onCorrupt: copy => log(`Invalid daily SOP checkpoint (${copy}) preserved separately; only verified progress will be reused.`, true),
+		});
+		if (!stored) return false;
+		this.restoreVerifiedProgress(stored, cases);
+		return true;
+	}
+
+	restoreVerifiedProgress(stored, cases) {
 		this.runId = stored.runId;
 		this.runStartedAt = stored.startedAt;
 		const allowed = new Set(cases.map(row => row.application_number));
@@ -84,10 +94,55 @@ class WeeklyECHRScraper {
 		log(`Resuming daily SOP checkpoint: ${this.processedCount}/${cases.length} already completed.`, true);
 	}
 
+	async restoreFromVerifiedActivity(cases) {
+		if (!this.panelRunId || !this.activityFile || !fs.existsSync(this.activityFile)) return;
+		// Only an unambiguous scanner run in today's panel-owned pool can be
+		// recovered. The old no-info log was written before D1 persistence,
+		// so never infer completion for those cases from an activity entry.
+		let runs;
+		try {
+			runs = await this.d1.querySQL(`SELECT id, started_at FROM echr_scraper_runs
+				WHERE run_mode = 'daily-subscription-sop' AND schedule_slot = '00:00'
+				AND DATE(started_at, '+3 hours') = ? AND total_count = ? LIMIT 2`, [this.businessDate, cases.length]);
+		} catch (error) {
+			if (/no such table:\s*echr_scraper_runs/i.test(String(error?.message))) return;
+			throw error;
+		}
+		if (runs.length !== 1 || !runs[0].id || !Number.isFinite(Date.parse(runs[0].started_at))) return;
+		const run = runs[0], eligible = new Set(cases.map(row => row.application_number)), found = new Map();
+		let sawStart = false;
+		const lines = createInterface({ input: fs.createReadStream(this.activityFile), crlfDelay: Infinity });
+		for await (const line of lines) {
+			let entry;
+			try { entry = JSON.parse(line); } catch { continue; }
+			if (entry?.runId !== run.id || entry.phase !== 'daily-subscription-sop' || !Number.isFinite(Date.parse(entry.at)) ||
+				new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul' }).format(new Date(entry.at)) !== this.businessDate) continue;
+			if (entry.type === 'run_started' && entry.caseCount === cases.length) sawStart = true;
+			if (sawStart && entry.type === 'found' && eligible.has(entry.applicationNumber)) {
+				found.set(entry.applicationNumber, { applicationNumber: entry.applicationNumber, type: 'found',
+					changed: entry.message === 'SOP kaydı bulundu · aşama değişikliği tespit edildi.' });
+			}
+		}
+		if (!sawStart) return;
+		const numbers = [...found.keys()], results = [];
+		// The date also consumes a bind slot (D1 allows 100 per statement).
+		for (let offset = 0; offset < numbers.length; offset += 99) {
+			const batch = numbers.slice(offset, offset + 99);
+			const rows = await this.d1.querySQL(`SELECT application_number FROM applications
+				WHERE application_number IN (${batch.map(() => '?').join(',')}) AND last_checked_date = ?
+				AND COALESCE(not_found_count, 0) = 0`, [...batch, this.businessDate]);
+			for (const number of new Set(rows.map(row => row.application_number))) {
+				if (batch.includes(number)) results.push(found.get(number));
+			}
+		}
+		this.restoreVerifiedProgress({ runId: run.id, startedAt: run.started_at, results }, cases);
+	}
+
 	recordActivity(type, details = {}) {
 		if (!this.activityFile) return;
 		try {
-			fs.appendFileSync(this.activityFile, `${JSON.stringify({
+			// Separate the new attempt from a prior torn JSONL tail.
+			fs.appendFileSync(this.activityFile, `${type === 'run_started' ? '\n' : ''}${JSON.stringify({
 				at: new Date().toISOString(),
 				runId: this.runId,
 				phase: 'daily-subscription-sop',
@@ -173,6 +228,7 @@ class WeeklyECHRScraper {
 			if (scope.date !== this.businessDate || !Array.isArray(scope.applicationNumbers)) {
 				throw new Error('The panel SOP scope must belong to the current Istanbul date.');
 			}
+			this.panelRunId = scope.run?.id || null;
 			const numbers = [...new Set(scope.applicationNumbers)];
 			if (numbers.some(number => !/^\d{1,8}\/\d{2}$/.test(number))) throw new Error('Invalid application number in panel scope.');
 			const existing = new Map();
@@ -229,7 +285,7 @@ class WeeklyECHRScraper {
 		// Get subscribed cases
 		const subscribedCases = await this.getSubscribedCases();
 		this.stats.total = subscribedCases.length;
-		this.restoreCheckpoint(subscribedCases);
+		if (!this.restoreCheckpoint(subscribedCases)) await this.restoreFromVerifiedActivity(subscribedCases);
 		await this.startDailyRun();
 
 		if (subscribedCases.length === 0) {
@@ -301,26 +357,25 @@ class WeeklyECHRScraper {
 						this.consecutiveTechnicalFailures = 0;
 						// SOP explicitly returned no information for this valid query.
 						log(`   ⚠️  SOP returned no information`, true);
-						this.recordActivity('no_info', {
-							applicationNumber: caseInfo.application_number,
-							knownInD1: true,
-							message: 'SOP bilgi döndürmedi; mevcut D1 kaydı korundu.',
-						});
-
-						// Keep the same not-found semantics without the legacy Wrangler
-						// command runner.
+						// A restart can repeat an already recorded miss. Do not
+						// increment it again, but invalidate a same-day prior hit.
 						await this.d1.querySQL(
 							`UPDATE applications
-							 SET not_found_count = not_found_count + 1,
+							 SET not_found_count = COALESCE(not_found_count, 0) + 1,
 								 last_checked_date = ${ISTANBUL_SQL_DATE},
-								 skip_scraping = CASE WHEN not_found_count + 1 >= 60 THEN 1 ELSE skip_scraping END,
+								 skip_scraping = CASE WHEN COALESCE(not_found_count, 0) + 1 >= 60 THEN 1 ELSE skip_scraping END,
 								 updated_at = CURRENT_TIMESTAMP
-							 WHERE application_number = ?`,
+							 WHERE application_number = ? AND (last_checked_date IS NOT ${ISTANBUL_SQL_DATE} OR COALESCE(not_found_count, 0) = 0)`,
 							[`${number}/${year}`],
 						);
 						this.stats.notFound++;
 						this.completedResults.set(caseInfo.application_number, { applicationNumber: caseInfo.application_number, type: 'no_info' });
 						this.checkpoint();
+						this.recordActivity('no_info', {
+							applicationNumber: caseInfo.application_number,
+							knownInD1: true,
+							message: 'SOP bilgi döndürmedi; mevcut D1 kaydı korundu.',
+						});
 					}
 
 				} catch (error) {
@@ -408,9 +463,10 @@ class WeeklyECHRScraper {
 			);
 		}
 		if (process.env.DAILY_SOP_OUTCOME_FILE) {
-			fs.writeFileSync(
+			writeJsonAtomic(
 				process.env.DAILY_SOP_OUTCOME_FILE,
-				JSON.stringify({ sourceAvailable, stats: this.stats })
+				{ sourceAvailable, date: this.businessDate, runId: this.runId, panelRunId: this.panelRunId, attemptId: process.env.DAILY_SOP_ATTEMPT_ID || null,
+				  processedCount: this.processedCount, stats: this.stats }
 			);
 		}
 	}

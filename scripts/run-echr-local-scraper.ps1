@@ -12,7 +12,8 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $scraperRoot = Join-Path $repoRoot 'db-old'
-$panelEnv = 'C:\Users\kadir\Projects\hukuki-is-dosya-yonetim-paneli\.env.local'
+$panelRoot = Join-Path (Split-Path -Parent $repoRoot) 'hukuki-is-dosya-yonetim-paneli'
+$panelEnv = Join-Path $panelRoot '.env.local'
 $runtimeDir = Join-Path $repoRoot 'local-data'
 $logDir = Join-Path $runtimeDir 'logs'
 $logPath = Join-Path $logDir ("echr-scraper-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
@@ -88,7 +89,8 @@ $env:ECHR_PUBLISHED_SNAPSHOT_REFRESH_URL = 'http://localhost:3000/api/echr-db/re
 # not an independently updated desktop Chrome / CDP protocol combination.
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $runtimeDir 'playwright-browsers'
 $env:ECHR_BROWSER_EXECUTABLE_PATH = $null
-& $nodePath (Join-Path $PSScriptRoot 'echr-browser-runtime.cjs') 2>&1 | Tee-Object -FilePath $logPath -Append
+$loggedChild = Join-Path $PSScriptRoot 'echr-log-child.cjs'
+& $nodePath $loggedChild $logPath $scraperRoot (Join-Path $PSScriptRoot 'echr-browser-runtime.cjs')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # The 02:00 full scan must not take the writer from an unfinished daily turn.
@@ -109,7 +111,10 @@ $remainingMinutes = [math]::Floor(($safeStopAt - (Get-Date)).TotalMinutes)
 if ($remainingMinutes -lt 1) { exit 0 }
 $env:MAX_RUNTIME_MINUTES = [string]$remainingMinutes
 $mutex = New-Object System.Threading.Mutex($false, 'Local\EchrMonthlyScraper')
-if (-not $mutex.WaitOne(0)) {
+$ownsMutex = $false
+try { $ownsMutex = $mutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
+if (-not $ownsMutex) {
     "[$(Get-Date -Format o)] Another ECHR scraper run is already active; this slot was skipped." | Add-Content -LiteralPath $logPath
     exit 0
 }
@@ -118,10 +123,10 @@ try {
     "`n[$(Get-Date -Format o)] Starting local ECHR scraper: slot=$Slot currentYearPriority=$($env:RUN_CURRENT_YEAR_PRIORITY_SCAN)" | Add-Content -LiteralPath $logPath
     Push-Location $scraperRoot
     try {
-        & $nodePath d1-target.js 2>&1 | Tee-Object -FilePath $logPath -Append
+        & $nodePath $loggedChild $logPath $scraperRoot d1-target.js
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-        & $nodePath monthly-scraper.js 2>&1 | Tee-Object -FilePath $logPath -Append
+        & $nodePath $loggedChild $logPath $scraperRoot monthly-scraper.js
         exit $LASTEXITCODE
     }
     finally {
@@ -129,6 +134,6 @@ try {
     }
 }
 finally {
-    $mutex.ReleaseMutex() | Out-Null
+    if ($ownsMutex) { $mutex.ReleaseMutex() | Out-Null }
     $mutex.Dispose()
 }

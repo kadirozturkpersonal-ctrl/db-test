@@ -64,18 +64,30 @@ test('daily subscription scan writes a local source-availability outcome for the
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'echr-daily-sop-'));
     const outcomePath = path.join(directory, 'outcome.json');
     const previous = process.env.DAILY_SOP_OUTCOME_FILE;
+    const previousAttempt = process.env.DAILY_SOP_ATTEMPT_ID;
     process.env.DAILY_SOP_OUTCOME_FILE = outcomePath;
+    process.env.DAILY_SOP_ATTEMPT_ID = 'synthetic-attempt';
     try {
         const scraper = new WeeklyECHRScraper('echr-db', { d1: {} });
+        scraper.businessDate = '2030-01-02';
+        scraper.runId = 'synthetic-scan';
+        scraper.panelRunId = 'synthetic-panel-run';
         scraper.stats.updated = 2;
         scraper.writeWorkflowOutcome();
         assert.deepEqual(JSON.parse(fs.readFileSync(outcomePath, 'utf8')), {
             sourceAvailable: true,
+            date: '2030-01-02',
+            runId: 'synthetic-scan',
+            panelRunId: 'synthetic-panel-run',
+            attemptId: 'synthetic-attempt',
+            processedCount: scraper.processedCount,
             stats: scraper.stats
         });
     } finally {
         if (previous === undefined) delete process.env.DAILY_SOP_OUTCOME_FILE;
         else process.env.DAILY_SOP_OUTCOME_FILE = previous;
+        if (previousAttempt === undefined) delete process.env.DAILY_SOP_ATTEMPT_ID;
+        else process.env.DAILY_SOP_ATTEMPT_ID = previousAttempt;
         fs.rmSync(directory, { recursive: true, force: true });
     }
 });

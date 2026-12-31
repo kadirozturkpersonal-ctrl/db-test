@@ -3,7 +3,9 @@ param()
 $ErrorActionPreference = 'Stop'
 if ((Get-TimeZone).BaseUtcOffset.TotalHours -ne 3) { throw 'Bu gorev Turkiye saat diliminde kurulmalidir.' }
 $runner = Join-Path $PSScriptRoot 'run-echr-local-daily-sop.ps1'
-$launcher = 'C:\Users\kadir\Projects\hukuki-is-dosya-yonetim-paneli\scripts\run-hidden-powershell.vbs'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$panelRoot = Join-Path (Split-Path -Parent $repoRoot) 'hukuki-is-dosya-yonetim-paneli'
+$launcher = Join-Path $panelRoot 'scripts\run-hidden-powershell.vbs'
 if (-not (Test-Path -LiteralPath $runner) -or -not (Test-Path -LiteralPath $launcher)) { throw 'Gizli gunluk calistirici bulunamadi.' }
 $command = '"{0}" "{1}" "{2}"' -f "$env:WINDIR\System32\wscript.exe", $launcher, $runner
 $firstRunDate = (Get-Date).Date.AddDays(1).ToString('dd/MM/yyyy')
