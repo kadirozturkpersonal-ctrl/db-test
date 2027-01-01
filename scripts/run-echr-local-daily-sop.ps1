@@ -4,7 +4,7 @@ param([switch]$Preflight, [switch]$RecoverToday, [ValidateRange(15,240)][int]$Re
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$panelRoot = 'D:\Projects\hukuki-is-dosya-yonetim-paneli'
+$panelRoot = Join-Path (Split-Path -Parent $repoRoot) 'hukuki-is-dosya-yonetim-paneli'
 $panelEnv = Join-Path $panelRoot '.env.local'
 $runtimeDir = Join-Path $repoRoot 'local-data'
 $logDir = Join-Path $runtimeDir 'logs'

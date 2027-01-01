@@ -12,7 +12,8 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $scraperRoot = Join-Path $repoRoot 'db-old'
-$panelEnv = 'D:\Projects\hukuki-is-dosya-yonetim-paneli\.env.local'
+$panelRoot = Join-Path (Split-Path -Parent $repoRoot) 'hukuki-is-dosya-yonetim-paneli'
+$panelEnv = Join-Path $panelRoot '.env.local'
 $runtimeDir = Join-Path $repoRoot 'local-data'
 $logDir = Join-Path $runtimeDir 'logs'
 $logPath = Join-Path $logDir ("echr-scraper-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))

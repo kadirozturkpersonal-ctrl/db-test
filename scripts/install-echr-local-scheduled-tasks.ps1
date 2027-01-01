@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $runner = Join-Path $PSScriptRoot 'run-echr-local-scraper.ps1'
 $dailySopRunner = Join-Path $PSScriptRoot 'run-echr-local-daily-sop.ps1'
-$hiddenLauncher = 'D:\Projects\hukuki-is-dosya-yonetim-paneli\scripts\run-hidden-powershell.vbs'
+$panelRoot = Join-Path (Split-Path -Parent $repoRoot) 'hukuki-is-dosya-yonetim-paneli'
+$hiddenLauncher = Join-Path $panelRoot 'scripts\run-hidden-powershell.vbs'
 
 if (-not (Test-Path -LiteralPath $runner)) { throw "Çalıştırıcı bulunamadı: $runner" }
 if (-not (Test-Path -LiteralPath $dailySopRunner)) { throw "Günlük SOP çalıştırıcısı bulunamadı: $dailySopRunner" }
